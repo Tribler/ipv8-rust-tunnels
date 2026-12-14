@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use socks5_proto::UdpHeader;
@@ -154,47 +155,31 @@ impl TunnelCommunity {
             return Err("Failed to unpack data cell".to_owned());
         };
 
-        let settings_guard = self.rt.settings.load();
-
         if self.rt.exits.load().contains_key(&circuit_id) {
-            let exits = self.rt.exits.load();
-            let exit = exits.get(&circuit_id).ok_or_else(|| format!("Cannot find exit {}", circuit_id))?;
+            match target {
+                Address::V4(addr) => return self.exit_data(circuit_id, SocketAddr::V4(addr), data).await,
+                Address::V6(addr) => return self.exit_data(circuit_id, SocketAddr::V6(addr), data).await,
+                Address::DomainAddress(_, _) => {
+                    let tunnels = self.self_handle.get().expect("Self handle uninitialized").clone();
 
-            if exit.is_introduction.load(Ordering::Relaxed) || exit.is_rendezvous.load(Ordering::Relaxed) {
-                return Err(format!("Dropping data for {circuit_id}: circuit is in-use be hidden services"));
-            }
+                    let Ok(permit) = Arc::clone(&self.rt.runtime.dns_requests).try_acquire_owned() else {
+                        debug!("Dropping exit packet for circuit {}: too many DNS requests", circuit_id);
+                        return Ok(());
+                    };
 
-            let resolved_target = self.resolve(target, circuit_id).await?;
-            let ip = resolved_target.ip();
+                    // Copy the payload so we can move it to a separate task without exhausting the bufferpool.
+                    let payload = data.to_vec();
 
-            // Switch is_global from std once it is available (https://github.com/rust-lang/rust/issues/27709).
-            if !is_global(ip) {
-                // For testing purposes, allow all IPs when bound to localhost.
-                if !self.local_addr.ip().is_loopback() {
-                    return Err(format!("Address {} is restricted. Dropping packet.", ip));
+                    self.rt.task_manager.spawn("exit_dns_lookup", async move {
+                        if let Err(e) = tunnels.exit_data_for_domain(circuit_id, target, payload).await {
+                            debug!("Exit DNS/send error on circuit {}: {}", circuit_id, e);
+                        }
+                        drop(permit);
+                    });
+
+                    return Ok(());
                 }
             }
-
-            let socket = exit
-                .socket
-                .get()
-                .unwrap_or_else(|| exit.create_socket(self.rt.clone(), settings_guard.exit_addr).unwrap());
-
-            if let Err(e) = socket.send_to(&data, resolved_target).await {
-                match e.kind() {
-                    std::io::ErrorKind::NetworkUnreachable
-                    | std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::TimedOut => {
-                        debug!("Failed to send data to {resolved_target} (OS Error {:?})", e.raw_os_error());
-                    }
-                    std::io::ErrorKind::WouldBlock => {
-                        warn!("Socket blocked while sending to {resolved_target}")
-                    }
-                    _ => return Err(format!("Failed to send data to {resolved_target}: {e}")),
-                }
-            }
-
-            return Ok(());
         }
 
         let circuit_guard = self.rt.circuits.load();
@@ -261,15 +246,66 @@ impl TunnelCommunity {
         Ok(())
     }
 
+    async fn exit_data_for_domain(&self, circuit_id: u32, target: Address, payload: Vec<u8>) -> Result<()> {
+        let resolved_target = self.resolve(target, circuit_id).await?;
+        self.exit_data(circuit_id, resolved_target, &payload).await
+    }
+
+    async fn exit_data(&self, circuit_id: u32, target: SocketAddr, payload: &[u8]) -> Result<()> {
+        let settings_guard = self.rt.settings.load();
+        let exits = self.rt.exits.load();
+        let exit = exits.get(&circuit_id).ok_or_else(|| format!("Cannot find exit {}", circuit_id))?;
+
+        if exit.is_introduction.load(Ordering::Relaxed) || exit.is_rendezvous.load(Ordering::Relaxed) {
+            return Err(format!("Dropping data for {circuit_id}: circuit is in-use by hidden services"));
+        }
+
+        let ip = target.ip();
+        // Switch to is_global from std once it is available (https://github.com/rust-lang/rust/issues/27709).
+        if !is_global(ip) {
+            // For testing purposes, allow all IPs when bound to localhost.
+            if !self.local_addr.ip().is_loopback() {
+                return Err(format!("Address {} is restricted. Dropping packet.", ip));
+            }
+        }
+
+        let socket = exit
+            .socket
+            .get()
+            .unwrap_or_else(|| exit.create_socket(self.rt.clone(), settings_guard.exit_addr).unwrap());
+
+        if let Err(e) = socket.send_to(payload, target).await {
+            match e.kind() {
+                std::io::ErrorKind::NetworkUnreachable
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::TimedOut => {
+                    debug!("Failed to send data to {target} (OS Error {:?})", e.raw_os_error());
+                }
+                std::io::ErrorKind::WouldBlock => {
+                    warn!("Socket blocked while sending to {target}")
+                }
+                _ => return Err(format!("Failed to send data to {target}: {e}")),
+            }
+        }
+
+        Ok(())
+    }
+
     async fn resolve(&self, address: Address, circuit_id: u32) -> Result<SocketAddr> {
         match address {
             Address::DomainAddress(var_len, port) => {
                 let host_str = String::from_utf8_lossy(&var_len.data);
                 let addr_string = format!("{}:{}", host_str, port);
 
-                let Ok(addr_iter) = tokio::net::lookup_host(&addr_string).await else {
+                let lookup_result =
+                    tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host(&addr_string))
+                        .await
+                        .map_err(|_| format!("DNS lookup timed out for {}", addr_string))?;
+
+                let Ok(addr_iter) = lookup_result else {
                     return Err(format!("Error while resolving address {}", addr_string));
                 };
+
                 let Some(addr) = addr_iter.last() else {
                     return Err(format!("Could not resolve address {}", addr_string));
                 };

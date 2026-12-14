@@ -554,14 +554,18 @@ impl TunnelCommunity {
         }
         let request: HTTPRequestPayload = unpack_cell_payload(cell)?;
 
-        let permit_result = match self.rt.exits.load().get(&circuit_id) {
-            Some(exit) => exit.http_requests.clone().try_acquire_owned(),
-            None => return Err(format!("dropping http-request, unknown exit")),
+        let exit_permit = match self.rt.exits.load().get(&circuit_id) {
+            Some(exit) => exit
+                .http_requests
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| "dropping http-request, exit request limit reached".to_owned())?,
+            None => return Err("dropping http-request, unknown exit".to_owned()),
         };
-        let permit = match permit_result {
-            Ok(permit) => permit,
-            Err(_) => return Err(format!("dropping http-request, request limit reached")),
-        };
+
+        let global_permit = Arc::clone(&self.rt.runtime.http_requests)
+            .try_acquire_owned()
+            .map_err(|_| "dropping http-request, global request limit reached".to_owned())?;
 
         // Handling a HTTP request can take a while, so spawn a separate task.
         let rt = self.rt.clone();
@@ -609,7 +613,8 @@ impl TunnelCommunity {
                 };
             }
             // Ensure the permit gets moved into this task and dropped at the end.
-            drop(permit);
+            drop(exit_permit);
+            drop(global_permit);
         });
         Ok(())
     }
