@@ -290,3 +290,6 @@ class TranscodeServer:
     def start_server(self, port: int) -> None:
         """Starts the transcode server on the specified port. Blocks until the socket is bound."""
         ...
+    def close_streams(self, infohash: bytes, file_index: Optional[int] = None) -> int:
+        """Aborts all active sessions for the given infohash (or just a specific file)."""
+        ...

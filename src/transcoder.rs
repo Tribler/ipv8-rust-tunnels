@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use dashmap::DashMap;
 use httparse;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -17,6 +18,34 @@ use ffmpeg_next::{self as ffmpeg, Codec, Rescale};
 use pyo3::prelude::*;
 
 const CACHE_LIMIT: usize = 10;
+
+fn parse_stream_target(url: &str) -> Option<(String, Option<usize>)> {
+    let path = url.split('?').next()?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let pos = segs.iter().position(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()))?;
+    let file_index = segs.get(pos + 2).and_then(|s| s.parse().ok());
+    Some((segs[pos].to_lowercase(), file_index))
+}
+
+fn http_status_for(e: &ffmpeg::Error) -> (u16, &'static str) {
+    match e {
+        ffmpeg::Error::HttpBadRequest => (400, "Bad Request"),
+        ffmpeg::Error::HttpUnauthorized => (401, "Unauthorized"),
+        ffmpeg::Error::HttpForbidden => (403, "Forbidden"),
+        ffmpeg::Error::HttpNotFound => (404, "Not Found"),
+        _ => (502, "Bad Gateway"),
+    }
+}
+
+async fn write_error_response(stream: &mut TcpStream, code: u16, reason: &str) {
+    let resp = format!(
+        "HTTP/1.1 {code} {reason}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
 
 struct RequestInfo {
     pub method: String,
@@ -72,8 +101,10 @@ impl RequestInfo {
 #[pyclass(from_py_object)]
 pub struct TranscodeServer {
     api_url: String,
-    cache: Arc<dashmap::DashMap<String, MediaMetadata>>,
+    cache: Arc<DashMap<String, MediaMetadata>>,
     local_addr: Arc<OnceCell<std::net::SocketAddr>>,
+    lookups: Arc<DashMap<(String, Option<usize>), Arc<AtomicBool>>>,
+    streams: Arc<DashMap<(String, Option<usize>), Arc<AtomicBool>>>,
 }
 
 impl Clone for TranscodeServer {
@@ -82,20 +113,36 @@ impl Clone for TranscodeServer {
             api_url: self.api_url.clone(),
             cache: Arc::clone(&self.cache),
             local_addr: Arc::clone(&self.local_addr),
+            lookups: Arc::clone(&self.lookups),
+            streams: Arc::clone(&self.streams),
         }
     }
 }
 
 impl TranscodeServer {
     pub fn get_metadata_inner(
-        cache: &Arc<dashmap::DashMap<String, MediaMetadata>>,
+        cache: &Arc<DashMap<String, MediaMetadata>>,
         stream_url: &str,
+        shutdown: Arc<AtomicBool>,
     ) -> Result<MediaMetadata, String> {
         if let Some(meta) = cache.get(stream_url) {
             return Ok(meta.clone());
         }
+        if shutdown.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_string());
+        }
 
-        let input = ffmpeg_next::format::input(stream_url).map_err(|e| format!("Can't open URL: {}", e))?;
+        let shutdown_clone = Arc::clone(&shutdown);
+        let input = ffmpeg_next::format::input_with_interrupt(&stream_url, move || {
+            shutdown_clone.load(Ordering::Relaxed)
+        })
+        .map_err(|e| {
+            if shutdown.load(Ordering::Relaxed) {
+                "Cancelled".to_string()
+            } else {
+                format!("Can't open URL: {}", e)
+            }
+        })?;
         let metadata = MediaMetadata::from_input(&input).map_err(|e| format!("Can't get metadata: {}", e))?;
 
         if cache.len() >= CACHE_LIMIT {
@@ -145,10 +192,58 @@ impl TranscodeServer {
             return;
         }
 
-        let metadata = match Self::get_metadata_inner(&self.cache, &stream_url) {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let key = if request.method == "HEAD" { None } else { parse_stream_target(&request.url) };
+        if let Some(ref key) = key {
+            if let Some(old) = self.streams.insert(key.clone(), Arc::clone(&shutdown)) {
+                old.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let input = if request.method == "HEAD" {
+            None
+        } else {
+            // Open the stream URL immediately, so that we can error early.
+            let url = stream_url.clone();
+            let sd = Arc::clone(&shutdown);
+            let opened = tokio::task::spawn_blocking(move || {
+                ffmpeg::format::input_with_interrupt(&url, move || sd.load(Ordering::Relaxed))
+            })
+            .await;
+
+            match opened {
+                Ok(Ok(input)) => Some(input),
+                Ok(Err(e)) => {
+                    info!("Failed to open stream {}: {:?}", request.url, e);
+                    let (code, reason) = if shutdown.load(Ordering::Relaxed) {
+                        (503, "Service Unavailable")
+                    } else {
+                        http_status_for(&e)
+                    };
+                    self.remove_stream(&key, &shutdown);
+                    write_error_response(&mut stream, code, reason).await;
+                    return;
+                }
+                Err(e) => {
+                    error!("Open task panicked: {:?}", e);
+                    self.remove_stream(&key, &shutdown);
+                    write_error_response(&mut stream, 500, "Internal Server Error").await;
+                    return;
+                }
+            }
+        };
+
+        let metadata = match Self::get_metadata_inner(&self.cache, &stream_url, Arc::clone(&shutdown)) {
             Ok(m) => m,
-            Err(_) => {
-                let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n").await;
+            Err(e) => {
+                info!("Metadata lookup failed for {}: {}", request.url, e);
+                self.remove_stream(&key, &shutdown);
+                let (code, reason) = if e == "Cancelled" {
+                    (503, "Service Unavailable")
+                } else {
+                    (502, "Bad Gateway")
+                };
+                write_error_response(&mut stream, code, reason).await;
                 return;
             }
         };
@@ -165,22 +260,23 @@ impl TranscodeServer {
         );
 
         if stream.write_all(response_headers.as_bytes()).await.is_err() {
+            self.remove_stream(&key, &shutdown);
             return;
         }
 
-        if request.method == "HEAD" {
+        // HEAD requests stop here.
+        let Some(input) = input else {
             return;
-        }
+        };
 
-        let shutdown = Arc::new(AtomicBool::new(false));
         let (transcode_tx, transcode_rx) = flume::bounded::<Vec<u8>>(100);
 
-        let stream_url_clone = stream_url.clone();
         let metadata_clone = metadata.clone();
+        let shutdown_clone = Arc::clone(&shutdown);
 
         tokio::task::spawn_blocking(move || {
-            let session = TranscodeSession::new(stream_url_clone, start_ms, stop_ms, transcode_tx);
-            if let Err(e) = session.run(metadata_clone) {
+            let session = TranscodeSession::new(start_ms, stop_ms, transcode_tx, shutdown_clone);
+            if let Err(e) = session.run(input, metadata_clone) {
                 error!("Transcoding failed: {:?}", e);
             }
         });
@@ -208,6 +304,7 @@ impl TranscodeServer {
             }
         }
         let _ = stream.write_all(b"0\r\n\r\n").await;
+        self.remove_stream(&key, &shutdown);
     }
 
     async fn handle_connection(&self, mut stream: TcpStream) {
@@ -230,6 +327,12 @@ impl TranscodeServer {
             Content-Length: 0\r\n\r\n";
         let _ = stream.write_all(not_found.as_bytes()).await;
     }
+
+    fn remove_stream(&self, key: &Option<(String, Option<usize>)>, shutdown: &Arc<AtomicBool>) {
+        if let Some(key) = key {
+            self.streams.remove_if(key, |_, v| Arc::ptr_eq(v, shutdown));
+        }
+    }
 }
 
 #[pymethods]
@@ -240,14 +343,31 @@ impl TranscodeServer {
         ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Info);
         TranscodeServer {
             api_url,
-            cache: Arc::new(dashmap::DashMap::new()),
+            cache: Arc::new(DashMap::new()),
             local_addr: Arc::new(OnceCell::new()),
+            lookups: Arc::new(DashMap::new()),
+            streams: Arc::new(DashMap::new()),
         }
     }
 
     pub fn get_metadata(&self, py: Python<'_>, stream_url: String) -> PyResult<MediaMetadata> {
-        py.detach(|| Self::get_metadata_inner(&self.cache, &stream_url))
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))
+        let key = parse_stream_target(&stream_url);
+        let shutdown = match key {
+            Some(ref k) => Arc::clone(
+                &*self.lookups.entry(k.clone()).or_insert_with(|| Arc::new(AtomicBool::new(false))),
+            ),
+            None => Arc::new(AtomicBool::new(false)),
+        };
+
+        let flag = Arc::clone(&shutdown);
+        let result = py.detach(|| Self::get_metadata_inner(&self.cache, &stream_url, flag));
+
+        if let Some(key) = key {
+            drop(shutdown);
+            self.lookups.remove_if(&key, |_, v| Arc::strong_count(v) == 1);
+        }
+
+        result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))
     }
 
     pub fn get_port(&self) -> Option<u16> {
@@ -293,10 +413,32 @@ impl TranscodeServer {
             }
         })
     }
+
+    /// Closes active streams for `infohash`. If `file_index` is None, all file
+    /// indices of that infohash are closed. Returns the number of streams closed.
+    #[pyo3(signature = (infohash, file_index=None))]
+    pub fn close_streams(&self, infohash: &[u8], file_index: Option<usize>) -> usize {
+        let infohash: String = infohash.iter().map(|b| format!("{:02x}", b)).collect();
+        let mut closed = 0;
+        for entry in self.streams.iter() {
+            let (hash, idx) = entry.key();
+            if *hash == infohash && file_index.map_or(true, |i| *idx == Some(i)) {
+                entry.value().store(true, Ordering::Relaxed);
+                closed += 1;
+            }
+        }
+        for entry in self.lookups.iter() {
+            let (hash, idx) = entry.key();
+            if *hash == infohash && file_index.map_or(true, |i| *idx == Some(i)) {
+                entry.value().store(true, Ordering::Relaxed);
+                closed += 1;
+            }
+        }
+        closed
+    }
 }
 
 struct TranscodeSession {
-    url: String,
     start_ms: i64,
     stop_ms: i64,
     tx: flume::Sender<Vec<u8>>,
@@ -304,8 +446,8 @@ struct TranscodeSession {
 }
 
 impl TranscodeSession {
-    pub fn new(url: String, start_ms: i64, stop_ms: i64, tx: flume::Sender<Vec<u8>>) -> Self {
-        TranscodeSession { url, start_ms, stop_ms, tx, shutdown: Arc::new(AtomicBool::new(false)) }
+    pub fn new(start_ms: i64, stop_ms: i64, tx: flume::Sender<Vec<u8>>, shutdown: Arc<AtomicBool>) -> Self {
+        TranscodeSession { start_ms, stop_ms, tx, shutdown }
     }
 
     unsafe extern "C" fn write_packet_callback(opaque: *mut c_void, buf: *const u8, buf_size: i32) -> i32 {
@@ -324,9 +466,11 @@ impl TranscodeSession {
         }
     }
 
-    pub fn run(self, metadata: MediaMetadata) -> Result<(), ffmpeg::Error> {
-        let mut input = ffmpeg::format::input(&self.url)?;
-
+    pub fn run(
+        self,
+        mut input: ffmpeg::format::context::Input,
+        metadata: MediaMetadata,
+    ) -> Result<(), ffmpeg::Error> {
         let mut video_stream = VideoStream::from_input(&input)?;
         let mut audio_stream_opt = AudioStream::from_input(&input)?;
 
