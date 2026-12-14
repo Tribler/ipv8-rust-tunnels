@@ -10,6 +10,9 @@ use tokio::sync::watch;
 
 use crate::community::serialization::Address;
 
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024; // 64 KiB
+const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug)]
@@ -123,7 +126,11 @@ pub async fn send_tcp_request(target: &Address, request: &[u8]) -> Result<(Vec<u
     let mut headers = String::new();
     loop {
         match reader.read_line(&mut headers).await {
+            Ok(0) => return Err("EOF while reading headers".to_string()),
             Ok(bytes) => {
+                if headers.len() > MAX_HTTP_HEADER_BYTES {
+                    return Err("HTTP headers exceed maximum allowed size".to_string());
+                }
                 if bytes < 3 {
                     break;
                 }
@@ -138,13 +145,18 @@ pub async fn send_tcp_request(target: &Address, request: &[u8]) -> Result<(Vec<u
         if header.starts_with("Content-Length") {
             for part in header.split(":") {
                 if !(part.starts_with("Content-Length")) {
-                    content_length = part.trim().parse::<usize>().unwrap();
+                    content_length =
+                        part.trim().parse::<usize>().map_err(|_| format!("invalid Content-Length"))?;
                 }
             }
         }
         if header.starts_with("Transfer-Encoding: chunked") {
             chunked = true;
         }
+    }
+
+    if content_length > MAX_HTTP_BODY_BYTES {
+        return Err(format!("Content-Length exceeds maximum allowed size"));
     }
 
     if content_length > 0 {
@@ -165,7 +177,12 @@ pub async fn send_tcp_request(target: &Address, request: &[u8]) -> Result<(Vec<u
         let mut buf = [0; 4096];
         match reader.read(&mut buf).await {
             Ok(0) => break,
-            Ok(n) => remainder.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                remainder.extend_from_slice(&buf[..n]);
+                if remainder.len() > MAX_HTTP_BODY_BYTES {
+                    return Err("HTTP body exceeds maximum allowed size".to_string());
+                }
+            }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(e) => return Err(format!("{}", e)),
         }
