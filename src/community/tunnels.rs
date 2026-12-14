@@ -19,7 +19,7 @@ use crate::community::serialization::{Address, MessageId};
 use crate::community::socks5::Socks5Server;
 use crate::request_cache::RequestCache;
 use crate::transport::buffer::Buffer;
-use crate::util::Result;
+use crate::util::{is_global, Result};
 
 #[derive(Clone)]
 pub struct TunnelCommunity {
@@ -167,8 +167,8 @@ impl TunnelCommunity {
             let resolved_target = self.resolve(target, circuit_id).await?;
             let ip = resolved_target.ip();
 
-            // Use is_global, once it is available.
-            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            // Switch is_global from std once it is available (https://github.com/rust-lang/rust/issues/27709).
+            if !is_global(ip) {
                 // For testing purposes, allow all IPs when bound to localhost.
                 if !self.local_addr.ip().is_loopback() {
                     return Err(format!("Address {} is restricted. Dropping packet.", ip));

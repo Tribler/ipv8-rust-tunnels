@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -106,14 +106,24 @@ pub fn create_socket_with_retry(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
 }
 
 pub async fn send_tcp_request(target: &Address, request: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    let stream_result = match target {
-        Address::V4(addr) => TcpStream::connect(addr).await,
-        Address::V6(addr) => TcpStream::connect(addr).await,
+    let socket_addr = match target {
+        Address::V4(addr) => SocketAddr::V4(*addr),
+        Address::V6(addr) => SocketAddr::V6(*addr),
         Address::DomainAddress(_, _) => {
-            TcpStream::connect((target.hostname().unwrap_or_default(), target.port())).await
+            let host = target.hostname().unwrap_or_default();
+            tokio::net::lookup_host((host, target.port()))
+                .await
+                .map_err(|e| format!("DNS lookup failed: {}", e))?
+                .find(|addr| is_global(addr.ip()))
+                .ok_or_else(|| "target address is not global".to_string())?
         }
     };
-    let Ok(mut stream) = stream_result else {
+
+    if !is_global(socket_addr.ip()) {
+        return Err("target address is not global".to_string());
+    }
+
+    let Ok(mut stream) = TcpStream::connect(socket_addr).await else {
         return Err(format!("error creating TCP stream"));
     };
 
@@ -287,4 +297,32 @@ pub async fn start_socks5_client(
         .map_err(|e| format!("failed to connect UDP socket to proxy: {}", e))?;
 
     Ok((associate_socket, tcp_stream))
+}
+
+pub fn is_global_v4(ip: Ipv4Addr) -> bool {
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        // Shared Address Space (100.64.0.0/10) & Benchmarking (198.18.0.0/15)
+        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000 == 0b0100_0000))
+        || (ip.octets()[0] == 198 && (ip.octets()[1] & 0b1111_1110 == 18))
+        || ip.is_multicast())
+}
+
+pub fn is_global_v6(ip: Ipv6Addr) -> bool {
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || ip.is_multicast())
+}
+
+pub fn is_global(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
 }
