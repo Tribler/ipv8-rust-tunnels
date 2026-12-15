@@ -100,7 +100,7 @@ impl ExitSocket {
 
     pub fn process(&self, cell: &mut CellPayload, is_inbound: bool) -> Result<Option<SocketAddr>, String> {
         if is_inbound {
-            cell.check(1, self.is_enabled())?;
+            cell.check(1)?;
             self.stats.add_up(cell.len());
             Ok(None)
         } else {

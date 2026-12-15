@@ -941,7 +941,7 @@ impl<'a> CellPayload<'a> {
     }
 
     #[inline(always)]
-    pub fn check(&self, relay_early_left: u8, exit_enabled: bool) -> Result<(), String> {
+    pub fn check(&self, relay_early_left: u8) -> Result<(), String> {
         if self.len() < 8 {
             return Err(format!("Cell too short ({})", self.len()));
         }
@@ -951,13 +951,6 @@ impl<'a> CellPayload<'a> {
         if self.is_relay_early() {
             if relay_early_left == 0 {
                 return Err("Maximum number of relay_early cells reached".to_owned());
-            }
-
-            if exit_enabled {
-                // Exit rules: only Extend (4) or Data (1) are allowed to set relay_early
-                if cell_id != 4 && cell_id != 1 {
-                    return Err(format!("Unexpected relay_early cell_id ({})", cell_id));
-                }
             }
         } else if cell_id == 4 {
             return Err("Extend cell missing mandatory relay_early flag".to_owned());

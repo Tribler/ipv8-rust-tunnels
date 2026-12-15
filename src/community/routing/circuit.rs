@@ -233,7 +233,7 @@ impl Circuit {
         let current_left = self.relay_early_left.load(std::sync::atomic::Ordering::Relaxed);
 
         if is_inbound {
-            cell.check(current_left, false)?;
+            cell.check(current_left)?;
             self.stats.add_down(cell.len(), util::get_time());
         } else {
             self.stats.add_up(cell.len());

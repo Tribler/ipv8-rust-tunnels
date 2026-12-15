@@ -92,7 +92,7 @@ impl Relay {
                 Ok(Some(self.peer_bw))
             } else {
                 let current_left = self.relay_early_left.load(std::sync::atomic::Ordering::Relaxed);
-                cell.check(current_left, false)?;
+                cell.check(current_left)?;
 
                 if cell.is_relay_early() {
                     self.relay_early_left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
