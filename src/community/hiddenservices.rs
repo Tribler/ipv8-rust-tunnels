@@ -1156,7 +1156,7 @@ impl TunnelCommunity {
         info!("Linking downloader {} and seeder {}", exit_dl.circuit_id, exit_sd.circuit_id);
 
         let response = LinkedE2EPayload { circuit_id: exit_dl.circuit_id, identifier: payload.identifier };
-        self.rt.send_cell(&response, Some(exit_dl.peer)).await?;
+        self.rt.send_cell(&response, Some(exit_dl.peer.address)).await?;
 
         _ = self.rt.remove_exit(exit_dl.circuit_id);
         _ = self.rt.remove_exit(exit_sd.circuit_id);

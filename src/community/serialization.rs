@@ -7,7 +7,7 @@ use deku::writer::Writer;
 use deku::{DekuContainerWrite, DekuError, DekuRead, DekuReader, DekuWrite, DekuWriter};
 
 use crate::crypto::cipher::{Direction, SessionKeys};
-use crate::crypto::keys::PublicKey;
+use crate::crypto::keys::{PrivateKey, PublicKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolDomain {
@@ -21,12 +21,11 @@ pub enum ProtocolDomain {
 // =========================================================================
 
 pub const NO_CRYPTO_PACKETS: [u8; 2] = [CellId::Create as u8, CellId::Created as u8];
-pub const ALLOWED_CELLS_FW: [u8; 13] = [
+pub const ALLOWED_CELLS_FW: [u8; 12] = [
     CellId::Data as u8,
     CellId::Create as u8,
     CellId::Extend as u8,
     CellId::Ping as u8,
-    CellId::Destroy as u8,
     CellId::EstablishIntro as u8,
     CellId::EstablishRendezvous as u8,
     CellId::CreateE2E as u8,
@@ -37,12 +36,11 @@ pub const ALLOWED_CELLS_FW: [u8; 13] = [
     CellId::HttpRequest as u8,
 ];
 
-pub const ALLOWED_CELLS_BW: [u8; 13] = [
+pub const ALLOWED_CELLS_BW: [u8; 12] = [
     CellId::Data as u8,
     CellId::Created as u8,
     CellId::Extended as u8,
     CellId::Pong as u8,
-    CellId::Destroy as u8,
     CellId::IntroEstablished as u8,
     CellId::RendezvousEstablished as u8,
     CellId::CreateE2E as u8,
@@ -674,6 +672,33 @@ pub fn unpack_cell_payload<T: for<'a> DekuReader<'a, ()>>(cell: &mut Vec<u8>) ->
         let short_name = full_name.split("::").last().unwrap_or(full_name);
         format!("error decoding cell payload {}: {}", short_name, e)
     })
+}
+
+pub fn pack_signed_payload(
+    buffer: &mut Vec<u8>,
+    prefix: &[u8],
+    my_sk: &PrivateKey,
+    payload: &impl deku::DekuContainerWrite,
+) -> Result<(), String> {
+    if prefix.len() != 22 {
+        return Err("invalid prefix length".to_owned());
+    }
+    let public_key = my_sk.public_key()?.key_to_bin()?;
+    let key_len = u16::try_from(public_key.len()).map_err(|_| "public key too long".to_owned())?;
+
+    buffer[..22].copy_from_slice(prefix);
+    let written = payload.to_slice(&mut buffer[22..]).map_err(|e| format!("serialization failed: {e:?}"))?;
+    if written == 0 {
+        return Err("empty payload".to_owned());
+    }
+    buffer.truncate(22 + written);
+    buffer.extend_from_slice(&key_len.to_be_bytes());
+    buffer.extend_from_slice(&public_key);
+    buffer[23..].rotate_right(2 + public_key.len());
+
+    let signature = my_sk.signature(buffer)?;
+    buffer.extend_from_slice(&signature);
+    Ok(())
 }
 
 pub fn unpack_signed_payload<T>(packet: &[u8]) -> Result<(PublicKey, T), String>

@@ -12,13 +12,14 @@ use tokio_util::sync::CancellationToken;
 use crate::community::routing::{peer::PeerFlag, table::RoutingTable};
 use crate::community::serialization::{could_be_bt, could_be_ipv8, Address, CellPayload};
 use crate::crypto::cipher::{Direction, SessionKeys};
+use crate::peer::Peer;
 use crate::transport::stats::AtomicStat;
 use crate::util;
 
 #[derive(Debug)]
 pub struct ExitSocket {
     pub circuit_id: u32,
-    pub peer: SocketAddr,
+    pub peer: Peer,
     pub http_requests: Arc<Semaphore>,
     pub creation_time: u64,
 
@@ -31,10 +32,10 @@ pub struct ExitSocket {
 }
 
 impl ExitSocket {
-    pub fn new(circuit_id: u32) -> Self {
+    pub fn new(circuit_id: u32, peer: Peer) -> Self {
         ExitSocket {
             circuit_id,
-            peer: SocketAddr::from((Ipv4Addr::from(0), 0)),
+            peer,
             http_requests: Arc::new(Semaphore::new(5)),
             creation_time: util::get_time(),
             keys: ArcSwap::from_pointee(Vec::new()),
@@ -105,7 +106,7 @@ impl ExitSocket {
             Ok(None)
         } else {
             self.stats.add_down(cell.len(), util::get_time());
-            Ok(Some(self.peer))
+            Ok(Some(self.peer.address))
         }
     }
 
@@ -193,7 +194,7 @@ impl ExitSocket {
 
                 exit.stats.add_down(packet.len(), util::get_time());
 
-                (exit.peer.clone(), buffer)
+                (exit.peer.address, buffer)
             }
         };
 

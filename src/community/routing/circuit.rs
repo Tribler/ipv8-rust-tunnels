@@ -88,7 +88,7 @@ pub struct Circuit {
     pub circuit_id: u32,
     pub goal_hops: u8,
     pub circuit_type: CircuitType,
-    pub peer: SocketAddr,
+    pub peer: Peer,
     pub socket: ArcSwapOption<UdpSocket>,
     pub creation_time: u64,
     pub infohash: Option<Vec<u8>>,
@@ -108,13 +108,7 @@ pub struct Circuit {
 }
 
 impl Circuit {
-    pub fn new(
-        circuit_id: u32,
-        goal_hops: u8,
-        ctype: CircuitType,
-        peer: SocketAddr,
-        max_relay_early: u8,
-    ) -> Self {
+    pub fn new(circuit_id: u32, goal_hops: u8, ctype: CircuitType, peer: Peer, max_relay_early: u8) -> Self {
         Circuit {
             circuit_id,
             goal_hops: goal_hops,
@@ -248,7 +242,7 @@ impl Circuit {
                 cell.set_relay_early(false);
             }
         }
-        Ok(Some(self.peer))
+        Ok(Some(self.peer.address))
     }
 }
 

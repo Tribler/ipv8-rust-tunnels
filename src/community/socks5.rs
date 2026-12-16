@@ -359,7 +359,7 @@ impl UDPAssociate {
                 }
 
                 let _ = circuit.process(&mut cell, false);
-                Some((circuit.peer.clone(), buffer, circuit_id))
+                Some((circuit.peer.address, buffer, circuit_id))
             }
             None => return None,
         }

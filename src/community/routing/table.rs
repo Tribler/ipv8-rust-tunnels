@@ -152,14 +152,13 @@ impl RoutingTable {
         matches!(is_ready.await, Some(Some((_, CircuitState::Ready))))
     }
 
-    pub fn insert_circuit(&self, circuit_id: u32, circuit: Arc<Circuit>) {
+    pub fn insert_circuit(&self, circuit: Arc<Circuit>) {
         self.circuits.rcu(|active_map| {
             let mut new_map = (**active_map).clone();
-            new_map.insert(circuit_id, Arc::clone(&circuit));
+            new_map.insert(circuit.circuit_id, circuit.clone());
             new_map
         });
     }
-
     pub fn remove_circuit(&self, circuit_id: u32) -> Option<Arc<Circuit>> {
         let mut item = None;
         self.circuits.rcu(|active_map| {
@@ -170,28 +169,31 @@ impl RoutingTable {
         item
     }
 
-    pub fn insert_relay(&self, relay_id: u32, relay: Arc<Relay>) {
+    pub fn insert_relay(&self, relay: Arc<Relay>) {
         self.relays.rcu(|active_map| {
             let mut new_map = (**active_map).clone();
-            new_map.insert(relay_id, Arc::clone(&relay));
+            new_map.insert(relay.circuit_id_fw, relay.clone());
+            new_map.insert(relay.circuit_id_bw, relay.clone());
             new_map
         });
     }
 
-    pub fn remove_relay(&self, relay_id: u32) -> Option<Arc<Relay>> {
-        let mut item = None;
-        self.relays.rcu(|active_map| {
+    pub fn remove_relay(&self, circuit_id: u32) -> Option<Arc<Relay>> {
+        let previous = self.relays.rcu(|active_map| {
             let mut new_map = (**active_map).clone();
-            item = new_map.remove(&relay_id);
+            if let Some(relay) = new_map.get(&circuit_id).cloned() {
+                new_map.remove(&relay.circuit_id_fw);
+                new_map.remove(&relay.circuit_id_bw);
+            }
             new_map
         });
-        item
+        previous.get(&circuit_id).cloned()
     }
 
-    pub fn insert_exit(&self, circuit_id: u32, exit: Arc<ExitSocket>) {
+    pub fn insert_exit(&self, exit: Arc<ExitSocket>) {
         self.exits.rcu(|active_map| {
             let mut new_map = (**active_map).clone();
-            new_map.insert(circuit_id, Arc::clone(&exit));
+            new_map.insert(exit.circuit_id, exit.clone());
             new_map
         });
     }

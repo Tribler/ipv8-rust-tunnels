@@ -434,7 +434,7 @@ impl PyTunnelEngine {
                 PyCircuitStats {
                     circuit_id: c.circuit_id,
                     goal_hops: c.goal_hops,
-                    peer: c.peer.to_string(),
+                    peer: c.peer.address.to_string(),
                     creation_time: c.creation_time,
                     state: c.state().to_string(),
                     circuit_type: c.circuit_type.to_string(),
@@ -473,8 +473,8 @@ impl PyTunnelEngine {
             .map(|(_, rv)| PyRendezvousStats {
                 circuit_id_dl: rv.circuit_id_dl,
                 circuit_id_sd: rv.circuit_id_sd,
-                peer_dl: rv.peer_dl.to_string(),
-                peer_sd: rv.peer_sd.to_string(),
+                peer_dl: rv.peer_dl.address.to_string(),
+                peer_sd: rv.peer_sd.address.to_string(),
                 bytes_up: rv.stats.bytes_up.load(Ordering::Relaxed),
                 bytes_down: rv.stats.bytes_down.load(Ordering::Relaxed),
                 creation_time: rv.creation_time,

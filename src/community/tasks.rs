@@ -11,7 +11,9 @@ use crate::community::routing::circuit::{Circuit, CircuitState, CircuitType, Hop
 use crate::community::routing::peer::PeerFlag;
 use crate::community::routing::table::RoutingTarget;
 use crate::community::runtime::TunnelEvent;
-use crate::community::serialization::{CreatePayload, DestroyPayload, DestroyReason, PingPayload, VarLenH};
+use crate::community::serialization::{
+    pack_signed_payload, CreatePayload, DestroyPayload, DestroyReason, PingPayload, VarLenH,
+};
 use crate::community::socks5::Socks5Server;
 use crate::community::tunnels::TunnelCommunity;
 use crate::crypto::keys::PrivateKey;
@@ -174,7 +176,7 @@ impl TunnelCommunity {
             circuit_id,
             goal_hops,
             ctype.clone(),
-            *addr,
+            next_peer.clone(),
             self.rt.settings.load().max_relay_early,
         );
         raw_circuit.infohash = infohash;
@@ -182,7 +184,7 @@ impl TunnelCommunity {
             raw_circuit.required_exit = required_exit;
         }
         let circuit = Arc::new(raw_circuit);
-        self.rt.insert_circuit(circuit_id, Arc::clone(&circuit));
+        self.rt.insert_circuit(Arc::clone(&circuit));
 
         info!("Sending initial create for circuit {} (type: {:?}) to {}", circuit_id, ctype, addr);
 
@@ -206,7 +208,7 @@ impl TunnelCommunity {
         };
 
         info!("Sending create for circuit {}", circuit.circuit_id);
-        if let Err(e) = self.rt.send_cell(&payload, Some(circuit.peer)).await {
+        if let Err(e) = self.rt.send_cell(&payload, Some(circuit.peer.address)).await {
             error!("Failed to send inital create to {:?}: {}", circuit.peer, e);
         }
 
@@ -309,7 +311,7 @@ impl TunnelCommunity {
         let mut processed_relays = HashSet::new();
         let mut processed_rvs = HashSet::new();
 
-        for (id, circuit) in self.rt.circuits.load().iter() {
+        for (id, circuit) in self.rt.circuits.load_full().iter() {
             if circuit.state() == CircuitState::Closing {
                 self.rt.remove_circuit(circuit.circuit_id);
                 continue;
@@ -339,7 +341,7 @@ impl TunnelCommunity {
             }
         }
 
-        let relays_guard = self.rt.relays.load();
+        let relays_guard = self.rt.relays.load_full();
         for (id, relay) in relays_guard.iter() {
             if !processed_relays.insert(relay.circuit_id_fw) {
                 continue;
@@ -362,7 +364,7 @@ impl TunnelCommunity {
             }
         }
 
-        let rvs_guard = self.rt.rendezvous.load();
+        let rvs_guard = self.rt.rendezvous.load_full();
         for (id, rv) in rvs_guard.iter() {
             if !processed_rvs.insert(rv.circuit_id_dl) {
                 continue;
@@ -454,17 +456,18 @@ impl TunnelCommunity {
         let relays = self.rt.relays.swap(Arc::new(HashMap::new()));
         let exits = self.rt.exits.swap(Arc::new(HashMap::new()));
 
-        for (circuit_id, _circuit) in circuits.iter() {
-            self.send_destroy(*circuit_id, DestroyReason::Shutdown).await;
+        for (circuit_id, circuit) in circuits.iter() {
+            self.send_destroy(*circuit_id, circuit.peer.address, DestroyReason::Shutdown).await;
         }
 
-        for (circuit_id, _relay) in relays.iter() {
-            self.send_destroy(*circuit_id, DestroyReason::Shutdown).await;
+        for (circuit_id, relay) in relays.iter() {
+            let peer = if *circuit_id == relay.circuit_id_fw { &relay.peer_fw } else { &relay.peer_bw };
+            self.send_destroy(*circuit_id, peer.address, DestroyReason::Shutdown).await;
         }
 
         for (circuit_id, exit) in exits.iter() {
             exit.token.cancel();
-            self.send_destroy(*circuit_id, DestroyReason::Shutdown).await;
+            self.send_destroy(*circuit_id, exit.peer.address, DestroyReason::Shutdown).await;
         }
 
         info!(
@@ -476,62 +479,88 @@ impl TunnelCommunity {
     }
 
     pub async fn remove_route(&self, id: u32, reason: DestroyReason, send_destroy: bool) {
-        if send_destroy {
-            self.send_destroy(id, reason).await;
-        }
-
-        if let Some(target) = self.rt.get_routing_object(id) {
-            match target {
-                RoutingTarget::Circuit(c) => {
-                    let was_ready = c.state() == CircuitState::Ready;
-                    if !c.closing.swap(true, std::sync::atomic::Ordering::Relaxed) && was_ready {
-                        self.rt.runtime.notify_circuit_state(id, CircuitState::Closing);
-                    }
-                    let rt = self.rt.clone();
-                    let hs_state = self.hs_state.clone();
-                    self.rt.task_manager.spawn("circuit-remove-pending", async move {
-                        sleep(Duration::from_secs(5)).await;
-                        rt.remove_circuit(id);
-                        hs_state.remove_broken_ips(id);
-                    });
-                    info!("Removed circuit {id} (reason={:?})", reason);
-                }
-                RoutingTarget::Exit(e) => {
-                    e.token.cancel();
-                    self.rt.remove_exit(id);
-                    info!("Removed exit {id} (reason={:?})", reason);
-                }
-                RoutingTarget::Relay(r) => {
-                    let fw_id = r.circuit_id_fw;
-                    let bw_id = r.circuit_id_bw;
-                    self.rt.remove_relay(fw_id);
-                    self.rt.remove_relay(bw_id);
-                    info!("Removed relay (fw={fw_id}, bw={bw_id}) (reason={:?})", reason);
-                }
-                RoutingTarget::Rendezvous(rv) => {
-                    let dl_id = rv.circuit_id_dl;
-                    let sd_id = rv.circuit_id_sd;
-                    self.rt.rendezvous.rcu(|active_map| {
-                        let mut new_map = (**active_map).clone();
-                        new_map.remove(&dl_id);
-                        new_map.remove(&sd_id);
-                        new_map
-                    });
-                    info!("Removed rendezvous (dl={dl_id}, sd={sd_id}) (reason={:?})", reason);
-                }
-            }
-        } else {
+        let Some(target) = self.rt.get_routing_object(id) else {
             warn!("Failed to remove unknown circuit ID {id}");
+            return;
+        };
+
+        match target {
+            RoutingTarget::Circuit(c) => {
+                let was_ready = c.state() == CircuitState::Ready;
+                if !c.closing.swap(true, std::sync::atomic::Ordering::Relaxed) && was_ready {
+                    self.rt.runtime.notify_circuit_state(id, CircuitState::Closing);
+                }
+                if send_destroy {
+                    self.send_destroy(id, c.peer.address, reason).await;
+                }
+                let rt = self.rt.clone();
+                let hs_state = self.hs_state.clone();
+                self.rt.task_manager.spawn("circuit-remove-pending", async move {
+                    sleep(Duration::from_secs(5)).await;
+                    rt.remove_circuit(id);
+                    hs_state.remove_broken_ips(id);
+                });
+                info!("Removed circuit {id} (reason={:?})", reason);
+            }
+            RoutingTarget::Exit(e) => {
+                e.token.cancel();
+                self.rt.remove_exit(id);
+                if send_destroy {
+                    self.send_destroy(id, e.peer.address, reason).await;
+                }
+                info!("Removed exit {id} (reason={:?})", reason);
+            }
+            RoutingTarget::Relay(r) => {
+                if self.rt.remove_relay(id).is_none() {
+                    return;
+                }
+                if send_destroy {
+                    self.send_destroy(r.circuit_id_fw, r.peer_fw.address, reason).await;
+                    self.send_destroy(r.circuit_id_bw, r.peer_bw.address, reason).await;
+                }
+                info!("Removed relay (fw={}, bw={}) (reason={reason:?})", r.circuit_id_fw, r.circuit_id_bw);
+            }
+            RoutingTarget::Rendezvous(rv) => {
+                let dl_id = rv.circuit_id_dl;
+                let sd_id = rv.circuit_id_sd;
+                self.rt.rendezvous.rcu(|active_map| {
+                    let mut new_map = (**active_map).clone();
+                    new_map.remove(&dl_id);
+                    new_map.remove(&sd_id);
+                    new_map
+                });
+                if send_destroy {
+                    self.send_destroy(rv.circuit_id_dl, rv.peer_dl.address, reason).await;
+                    self.send_destroy(rv.circuit_id_sd, rv.peer_sd.address, reason).await;
+                }
+                info!("Removed rendezvous (dl={dl_id}, sd={sd_id}) (reason={:?})", reason);
+            }
         }
     }
 
-    pub async fn send_destroy(&self, circuit_id: u32, reason: DestroyReason) {
-        let payload = DestroyPayload { circuit_id, reason: reason as u16 };
+    pub async fn send_destroy(&self, circuit_id: u32, target_addr: SocketAddr, reason: DestroyReason) {
+        let result: Result<(), String> = async {
+            let payload = DestroyPayload { circuit_id, reason: reason as u16 };
+            let mut buffer =
+                self.rt.outbound_pool.pull().await.map_err(|e| format!("Outbound pool error: {e}"))?;
+            let buf = buffer.inner.as_mut().unwrap();
 
-        match self.rt.send_cell(&payload, None).await {
+            {
+                let my_sk_guard = self.rt.runtime.my_sk.load();
+                let my_sk = my_sk_guard.as_ref().ok_or_else(|| "Missing private key".to_string())?;
+                let settings = self.rt.settings.load();
+                pack_signed_payload(buf, &settings.prefix, my_sk, &payload)?;
+            }
+
+            self.rt.send_packet(target_addr, buffer).await?;
+            Ok(())
+        }
+        .await;
+
+        match result {
             Ok(_) => debug!("Sending destroy for circuit {}", circuit_id),
-            Err(e) => error!("error sending destroy: {}", e),
-        };
+            Err(e) => error!("Error sending destroy for circuit {}: {}", circuit_id, e),
+        }
     }
 
     pub async fn start_socks5_server(&self, port: u16, hops: u8) -> Result<u16, String> {

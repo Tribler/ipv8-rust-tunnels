@@ -5,17 +5,18 @@ use pyo3::pyclass;
 
 use crate::community::serialization::CellPayload;
 use crate::crypto::cipher::{Direction, SessionKeys};
+use crate::peer::Peer;
 use crate::transport::stats::AtomicStat;
 use crate::util;
 
 #[derive(Debug)]
 pub struct Rendezvous {
     pub circuit_id_dl: u32,
-    pub peer_dl: SocketAddr,
+    pub peer_dl: Peer,
     pub keys_dl: ArcSwap<Vec<SessionKeys>>,
 
     pub circuit_id_sd: u32,
-    pub peer_sd: SocketAddr,
+    pub peer_sd: Peer,
     pub keys_sd: ArcSwap<Vec<SessionKeys>>,
 
     pub stats: AtomicStat,
@@ -25,10 +26,10 @@ pub struct Rendezvous {
 impl Rendezvous {
     pub fn new(
         circuit_id_dl: u32,
-        peer_dl: SocketAddr,
+        peer_dl: Peer,
         keys_dl: Vec<SessionKeys>,
         circuit_id_sd: u32,
-        peer_sd: SocketAddr,
+        peer_sd: Peer,
         keys_sd: Vec<SessionKeys>,
     ) -> Self {
         Self {
@@ -80,10 +81,10 @@ impl Rendezvous {
         is_inbound: bool,
         circuit_id: u32,
     ) -> Result<Option<SocketAddr>, String> {
-        let (target_peer, target_circuit_id, is_downlink) = if circuit_id == self.circuit_id_dl {
-            (self.peer_sd, self.circuit_id_sd, true)
+        let (target_addr, target_circuit_id, is_downlink) = if circuit_id == self.circuit_id_dl {
+            (self.peer_sd.address, self.circuit_id_sd, true)
         } else {
-            (self.peer_dl, self.circuit_id_dl, false)
+            (self.peer_dl.address, self.circuit_id_dl, false)
         };
 
         if is_downlink {
@@ -96,7 +97,7 @@ impl Rendezvous {
             cell.swap_circuit_id(target_circuit_id);
         }
 
-        Ok(Some(target_peer))
+        Ok(Some(target_addr))
     }
 }
 

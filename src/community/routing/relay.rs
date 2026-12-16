@@ -6,16 +6,17 @@ use pyo3::pyclass;
 
 use crate::community::serialization::CellPayload;
 use crate::crypto::cipher::{Direction, SessionKeys};
+use crate::peer::Peer;
 use crate::transport::stats::AtomicStat;
 use crate::util;
 
 #[derive(Debug)]
 pub struct Relay {
     pub circuit_id_fw: u32,
-    pub peer_fw: SocketAddr,
+    pub peer_fw: Peer,
 
     pub circuit_id_bw: u32,
-    pub peer_bw: SocketAddr,
+    pub peer_bw: Peer,
 
     pub rendezvous_relay: bool,
     pub keys: ArcSwap<Vec<SessionKeys>>,
@@ -27,9 +28,9 @@ pub struct Relay {
 impl Relay {
     pub fn new(
         circuit_id_fw: u32,
-        peer_fw: SocketAddr,
+        peer_fw: Peer,
         circuit_id_bw: u32,
-        peer_bw: SocketAddr,
+        peer_bw: Peer,
         max_relay_early: u8,
     ) -> Self {
         Relay {
@@ -89,7 +90,7 @@ impl Relay {
 
             if circuit_id == self.circuit_id_fw {
                 cell.swap_circuit_id(self.circuit_id_bw);
-                Ok(Some(self.peer_bw))
+                Ok(Some(self.peer_bw.address))
             } else {
                 let current_left = self.relay_early_left.load(std::sync::atomic::Ordering::Relaxed);
                 cell.check(current_left)?;
@@ -99,15 +100,15 @@ impl Relay {
                 }
 
                 cell.swap_circuit_id(self.circuit_id_fw);
-                Ok(Some(self.peer_fw))
+                Ok(Some(self.peer_fw.address))
             }
         } else {
             self.stats.add_down(cell.len(), util::get_time());
 
             if circuit_id == self.circuit_id_bw {
-                Ok(Some(self.peer_bw))
+                Ok(Some(self.peer_bw.address))
             } else {
-                Ok(Some(self.peer_fw))
+                Ok(Some(self.peer_fw.address))
             }
         }
     }

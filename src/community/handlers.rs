@@ -12,10 +12,12 @@ use crate::community::routing::circuit::{Circuit, CircuitState, Hop, Hops};
 use crate::community::routing::exit::ExitSocket;
 use crate::community::routing::peer::PeerFlag;
 use crate::community::routing::relay::Relay;
+use crate::community::routing::table::RoutingTarget;
 use crate::community::serialization::{
     unpack_cell_payload, unpack_signed_payload, Address, CandidatePayload, CellId, CreatePayload,
-    CreatedPayload, DestroyPayload, ExtendPayload, ExtendedPayload, HTTPRequestPayload, HTTPResponsePayload,
-    MessageId, PingPayload, PongPayload, Raw, TestRequestPayload, TestResponsePayload, VarLenH,
+    CreatedPayload, DestroyPayload, DestroyReason, ExtendPayload, ExtendedPayload, HTTPRequestPayload,
+    HTTPResponsePayload, MessageId, PingPayload, PongPayload, Raw, TestRequestPayload, TestResponsePayload,
+    VarLenH,
 };
 use crate::community::speedtest::TestMetric;
 use crate::community::tunnels::TunnelCommunity;
@@ -28,7 +30,7 @@ use crate::util::{send_tcp_request, Result};
 pub struct CreateRequestCache {
     pub identifier: u16,
     pub fw_circuit_id: u32,
-    pub fw_addr: SocketAddr,
+    pub fw_peer: Peer,
     pub bw_circuit_id: u32,
 }
 
@@ -61,7 +63,6 @@ impl TunnelCommunity {
             CellId::Extended => self.on_extended(address, circuit_id, buffer).await,
             CellId::Ping => self.on_ping(address, circuit_id, buffer).await,
             CellId::Pong => self.on_pong(address, circuit_id, buffer).await,
-            CellId::Destroy => self.on_destroy(address, circuit_id, buffer).await,
             CellId::TestRequest => self.on_test_request(address, circuit_id, buffer).await,
             CellId::TestResponse => self.on_test_response(address, circuit_id, buffer).await,
             CellId::HttpRequest => self.on_http_request(address, circuit_id, buffer).await,
@@ -103,11 +104,14 @@ impl TunnelCommunity {
             .encrypt_in_place(&mut candidates_enc, Direction::Forward)
             .map_err(|e| format!("Failed to encrypt candidates: {}", e))?;
 
-        let mut exit = ExitSocket::new(circuit_id);
-        exit.peer = address.into();
+        let public_key = PublicKey::from_bytes(&payload.node_public_key.data)
+            .map_err(|e| format!("Invalid public key in create: {e}"))?;
+        let peer = Peer { address, public_key, private_key: None };
+
+        let exit = ExitSocket::new(circuit_id, peer);
         exit.keys.store(std::sync::Arc::new(vec![session_keys]));
 
-        self.rt.insert_exit(circuit_id, Arc::new(exit));
+        self.rt.insert_exit(Arc::new(exit));
 
         let auth_fixed: [u8; 32] =
             auth.as_slice()[..32].try_into().map_err(|e| format!("bad auth size: {e}"))?;
@@ -148,15 +152,14 @@ impl TunnelCommunity {
             let session_keys: Vec<SessionKeys> = (**exit.keys.load()).clone();
             let relay = Arc::new(Relay::new(
                 cache.fw_circuit_id,
-                cache.fw_addr,
+                cache.fw_peer.clone(),
                 exit.circuit_id,
-                exit.peer,
+                exit.peer.clone(),
                 self.rt.settings.load().max_relay_early,
             ));
             relay.keys.store(Arc::new(session_keys));
 
-            self.rt.insert_relay(cache.fw_circuit_id, relay.clone());
-            self.rt.insert_relay(cache.bw_circuit_id, relay.clone());
+            self.rt.insert_relay(relay.clone());
 
             let extended = ExtendedPayload {
                 circuit_id: relay.circuit_id_bw,
@@ -211,13 +214,19 @@ impl TunnelCommunity {
         };
 
         let target = match self.peer_cache.get_by_public_key_bin(&payload.node_public_key.data) {
-            Some(cached_node) => cached_node.peer.address,
-            None => match payload.node_addr {
-                Address::V4(addr) => SocketAddr::V4(addr),
-                Address::V6(addr) => SocketAddr::V6(addr),
-                Address::DomainAddress(_, _) => return Err("cannot extend to domain address".to_owned()),
-            },
+            Some(cached_node) => cached_node.peer.clone(),
+            None => {
+                let address = match payload.node_addr {
+                    Address::V4(addr) => SocketAddr::V4(addr),
+                    Address::V6(addr) => SocketAddr::V6(addr),
+                    Address::DomainAddress(_, _) => return Err("cannot extend to domain address".to_owned()),
+                };
+                let public_key = PublicKey::from_bytes(&payload.node_public_key.data)
+                    .map_err(|e| format!("invalid public key in extend: {e}"))?;
+                Peer { address, public_key, private_key: None }
+            }
         };
+        let target_addr = target.address;
 
         let node_public_key = self.rt.runtime.get_my_public_key();
         let to_circuit_id = self.generate_circuit_id();
@@ -233,7 +242,7 @@ impl TunnelCommunity {
         let cache: CreateRequestCache = CreateRequestCache {
             identifier: payload.identifier,
             fw_circuit_id: to_circuit_id,
-            fw_addr: target,
+            fw_peer: target,
             bw_circuit_id: circuit_id,
         };
         self.request_cache.add_identifier(
@@ -243,7 +252,7 @@ impl TunnelCommunity {
             Some(Arc::new(cache)),
         );
 
-        self.rt.send_cell(&create, Some(target)).await?;
+        self.rt.send_cell(&create, Some(target_addr)).await?;
         Ok(())
     }
 
@@ -480,20 +489,33 @@ impl TunnelCommunity {
     pub async fn on_destroy(
         &self,
         _address: SocketAddr,
-        circuit_id: u32,
+        _circuit_id: u32,
         packet: &mut Vec<u8>,
     ) -> Result<()> {
-        let (_, payload): (PublicKey, DestroyPayload) = unpack_signed_payload(packet)?;
-        info!("Got destroy for circuit {} (reason={})", circuit_id, payload.reason);
+        let (pk, payload): (PublicKey, DestroyPayload) = unpack_signed_payload(packet)?;
+        let circuit_id = payload.circuit_id;
 
-        if let Some(circuit) = self.rt.circuits.load().get(&circuit_id) {
-            self.rt.remove_circuit(circuit.circuit_id);
-        } else if let Some(relay) = self.rt.relays.load().get(&circuit_id) {
-            self.rt.remove_relay(relay.circuit_id_fw);
-            self.rt.remove_relay(relay.circuit_id_bw);
-        } else if let Some(exit) = self.rt.exits.load().get(&circuit_id) {
-            self.rt.remove_exit(exit.circuit_id);
+        let Some(target) = self.rt.get_routing_object(payload.circuit_id) else {
+            return Ok(());
+        };
+
+        let (neighbor, forward) = match &target {
+            RoutingTarget::Circuit(c) => (&c.peer, false),
+            RoutingTarget::Exit(e) => (&e.peer, false),
+            RoutingTarget::Relay(r) => {
+                (if circuit_id == r.circuit_id_fw { &r.peer_fw } else { &r.peer_bw }, true)
+            }
+            RoutingTarget::Rendezvous(rv) => {
+                (if circuit_id == rv.circuit_id_dl { &rv.peer_dl } else { &rv.peer_sd }, true)
+            }
+        };
+
+        if pk != neighbor.public_key {
+            return Err(format!("Destroy for circuit {circuit_id} signed by a non-neighbor"));
         }
+
+        info!("Got destroy for circuit {circuit_id} (reason={})", payload.reason);
+        self.remove_route(circuit_id, DestroyReason::Unknown, forward).await;
         Ok(())
     }
 
