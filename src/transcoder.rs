@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dashmap::DashMap;
 use httparse;
@@ -10,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::OnceCell;
+use tokio_util::task::TaskTracker;
 
 use ffmpeg_next::codec::Context;
 use ffmpeg_next::media::Type as MediaType;
@@ -45,6 +47,23 @@ async fn write_error_response(stream: &mut TcpStream, code: u16, reason: &str) {
          Connection: close\r\n\r\n"
     );
     let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+fn cancel_matching(
+    map: &DashMap<(String, Option<usize>), StreamEntry>,
+    infohash: &str,
+    file_index: Option<usize>,
+) -> Vec<StreamEntry> {
+    map.iter()
+        .filter(|e| {
+            let (hash, idx) = e.key();
+            hash == infohash && file_index.map_or(true, |i| *idx == Some(i))
+        })
+        .map(|e| {
+            e.value().cancel();
+            e.value().clone()
+        })
+        .collect()
 }
 
 struct RequestInfo {
@@ -98,13 +117,42 @@ impl RequestInfo {
     }
 }
 
+#[derive(Clone)]
+pub struct StreamEntry {
+    shutdown: Arc<AtomicBool>,
+    tasks: TaskTracker,
+}
+
+impl StreamEntry {
+    pub fn new() -> Self {
+        Self { shutdown: Arc::new(AtomicBool::new(false)), tasks: TaskTracker::new() }
+    }
+
+    pub fn shutdown(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    pub fn cancel(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+
+    pub async fn wait(&self) {
+        self.tasks.wait().await
+    }
+
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shutdown, &other.shutdown)
+    }
+}
+
 #[pyclass(from_py_object)]
 pub struct TranscodeServer {
     api_url: String,
     cache: Arc<DashMap<String, MediaMetadata>>,
     local_addr: Arc<OnceCell<std::net::SocketAddr>>,
-    lookups: Arc<DashMap<(String, Option<usize>), Arc<AtomicBool>>>,
-    streams: Arc<DashMap<(String, Option<usize>), Arc<AtomicBool>>>,
+    runtime: Arc<OnceCell<tokio::runtime::Handle>>,
+    lookups: Arc<DashMap<(String, Option<usize>), StreamEntry>>,
+    streams: Arc<DashMap<(String, Option<usize>), StreamEntry>>,
 }
 
 impl Clone for TranscodeServer {
@@ -113,6 +161,7 @@ impl Clone for TranscodeServer {
             api_url: self.api_url.clone(),
             cache: Arc::clone(&self.cache),
             local_addr: Arc::clone(&self.local_addr),
+            runtime: Arc::clone(&self.runtime),
             lookups: Arc::clone(&self.lookups),
             streams: Arc::clone(&self.streams),
         }
@@ -192,11 +241,12 @@ impl TranscodeServer {
             return;
         }
 
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let entry = StreamEntry::new();
+        let shutdown = entry.shutdown();
         let key = if request.method == "HEAD" { None } else { parse_stream_target(&request.url) };
         if let Some(ref key) = key {
-            if let Some(old) = self.streams.insert(key.clone(), Arc::clone(&shutdown)) {
-                old.store(true, Ordering::Relaxed);
+            if let Some(old) = self.streams.insert(key.clone(), entry.clone()) {
+                old.shutdown.store(true, Ordering::Relaxed);
             }
         }
 
@@ -220,13 +270,13 @@ impl TranscodeServer {
                     } else {
                         http_status_for(&e)
                     };
-                    self.remove_stream(&key, &shutdown);
+                    self.remove_stream(&key, &entry);
                     write_error_response(&mut stream, code, reason).await;
                     return;
                 }
                 Err(e) => {
                     error!("Open task panicked: {:?}", e);
-                    self.remove_stream(&key, &shutdown);
+                    self.remove_stream(&key, &entry);
                     write_error_response(&mut stream, 500, "Internal Server Error").await;
                     return;
                 }
@@ -237,7 +287,7 @@ impl TranscodeServer {
             Ok(m) => m,
             Err(e) => {
                 info!("Metadata lookup failed for {}: {}", request.url, e);
-                self.remove_stream(&key, &shutdown);
+                self.remove_stream(&key, &entry);
                 let (code, reason) = if e == "Cancelled" {
                     (503, "Service Unavailable")
                 } else {
@@ -260,7 +310,7 @@ impl TranscodeServer {
         );
 
         if stream.write_all(response_headers.as_bytes()).await.is_err() {
-            self.remove_stream(&key, &shutdown);
+            self.remove_stream(&key, &entry);
             return;
         }
 
@@ -274,7 +324,7 @@ impl TranscodeServer {
         let metadata_clone = metadata.clone();
         let shutdown_clone = Arc::clone(&shutdown);
 
-        tokio::task::spawn_blocking(move || {
+        entry.tasks.spawn_blocking(move || {
             let session = TranscodeSession::new(start_ms, stop_ms, transcode_tx, shutdown_clone);
             if let Err(e) = session.run(input, metadata_clone) {
                 error!("Transcoding failed: {:?}", e);
@@ -304,7 +354,7 @@ impl TranscodeServer {
             }
         }
         let _ = stream.write_all(b"0\r\n\r\n").await;
-        self.remove_stream(&key, &shutdown);
+        self.remove_stream(&key, &entry);
     }
 
     async fn handle_connection(&self, mut stream: TcpStream) {
@@ -328,9 +378,10 @@ impl TranscodeServer {
         let _ = stream.write_all(not_found.as_bytes()).await;
     }
 
-    fn remove_stream(&self, key: &Option<(String, Option<usize>)>, shutdown: &Arc<AtomicBool>) {
+    fn remove_stream(&self, key: &Option<(String, Option<usize>)>, entry: &StreamEntry) {
+        entry.tasks.close();
         if let Some(key) = key {
-            self.streams.remove_if(key, |_, v| Arc::ptr_eq(v, shutdown));
+            self.streams.remove_if(key, |_, v| v.same_as(entry));
         }
     }
 }
@@ -345,29 +396,37 @@ impl TranscodeServer {
             api_url,
             cache: Arc::new(DashMap::new()),
             local_addr: Arc::new(OnceCell::new()),
+            runtime: Arc::new(OnceCell::new()),
             lookups: Arc::new(DashMap::new()),
             streams: Arc::new(DashMap::new()),
         }
     }
 
     pub fn get_metadata(&self, py: Python<'_>, stream_url: String) -> PyResult<MediaMetadata> {
-        let key = parse_stream_target(&stream_url);
-        let shutdown = match key {
-            Some(ref k) => Arc::clone(
-                &*self.lookups.entry(k.clone()).or_insert_with(|| Arc::new(AtomicBool::new(false))),
-            ),
-            None => Arc::new(AtomicBool::new(false)),
+        let Some(key) = parse_stream_target(&stream_url) else {
+            // Bad request
+            let result = py.detach(|| {
+                Self::get_metadata_inner(&self.cache, &stream_url, Arc::new(AtomicBool::new(false)))
+            });
+            return result.map_err(pyo3::exceptions::PyRuntimeError::new_err);
         };
 
-        let flag = Arc::clone(&shutdown);
-        let result = py.detach(|| Self::get_metadata_inner(&self.cache, &stream_url, flag));
+        // Concurrent lookups for the same key share one entry. We request a token to keep track of them.
+        let (entry, token) = {
+            let e = self.lookups.entry(key.clone()).or_insert_with(StreamEntry::new);
+            (e.clone(), e.tasks.token())
+        };
 
-        if let Some(key) = key {
-            drop(shutdown);
-            self.lookups.remove_if(&key, |_, v| Arc::strong_count(v) == 1);
+        let shutdown = entry.shutdown();
+        let result = py.detach(|| Self::get_metadata_inner(&self.cache, &stream_url, shutdown));
+        drop(token);
+
+        // The last lookup removes the entry and closes the tracker.
+        if self.lookups.remove_if(&key, |_, v| v.same_as(&entry) && v.tasks.is_empty()).is_some() {
+            entry.tasks.close();
         }
 
-        result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))
+        result.map_err(pyo3::exceptions::PyRuntimeError::new_err)
     }
 
     pub fn get_port(&self) -> Option<u16> {
@@ -384,6 +443,7 @@ impl TranscodeServer {
         py.detach(move || {
             std::thread::spawn(move || {
                 let rt = tokio::runtime::Runtime::new().unwrap();
+                let _ = this.runtime.set(rt.handle().clone());
                 rt.block_on(async {
                     let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
                         Ok(l) => l,
@@ -416,25 +476,40 @@ impl TranscodeServer {
 
     /// Closes active streams for `infohash`. If `file_index` is None, all file
     /// indices of that infohash are closed. Returns the number of streams closed.
-    #[pyo3(signature = (infohash, file_index=None))]
-    pub fn close_streams(&self, infohash: &[u8], file_index: Option<usize>) -> usize {
+    #[pyo3(signature = (infohash, file_index=None, timeout_ms=10_000))]
+    pub fn close_streams(
+        &self,
+        py: Python<'_>,
+        infohash: &[u8],
+        file_index: Option<usize>,
+        timeout_ms: u64,
+    ) -> PyResult<usize> {
         let infohash: String = infohash.iter().map(|b| format!("{:02x}", b)).collect();
-        let mut closed = 0;
-        for entry in self.streams.iter() {
-            let (hash, idx) = entry.key();
-            if *hash == infohash && file_index.map_or(true, |i| *idx == Some(i)) {
-                entry.value().store(true, Ordering::Relaxed);
-                closed += 1;
-            }
+
+        let mut entries = cancel_matching(&self.streams, &infohash, file_index);
+        entries.extend(cancel_matching(&self.lookups, &infohash, file_index));
+        let closed = entries.len();
+
+        let handle = self
+            .runtime
+            .get()
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("server not started"))?;
+
+        let all_done = py.detach(|| {
+            handle.block_on(async {
+                tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                    for e in &entries {
+                        e.wait().await;
+                    }
+                })
+                .await
+            })
+        });
+
+        match all_done {
+            Ok(_) => Ok(closed),
+            Err(_) => Err(pyo3::exceptions::PyTimeoutError::new_err("streams did not close in time")),
         }
-        for entry in self.lookups.iter() {
-            let (hash, idx) = entry.key();
-            if *hash == infohash && file_index.map_or(true, |i| *idx == Some(i)) {
-                entry.value().store(true, Ordering::Relaxed);
-                closed += 1;
-            }
-        }
-        closed
     }
 }
 
