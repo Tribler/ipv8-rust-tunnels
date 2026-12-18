@@ -591,9 +591,13 @@ impl TunnelCommunity {
 
         // Handling a HTTP request can take a while, so spawn a separate task.
         let rt = self.rt.clone();
+        let is_allowed = self.local_addr.ip().is_loopback();
         self.rt.task_manager.spawn("http_request", async move {
-            let Ok(result) =
-                timeout(Duration::new(5, 0), send_tcp_request(&request.target, &request.request.data)).await
+            let Ok(result) = timeout(
+                Duration::new(5, 0),
+                send_tcp_request(&request.target, &request.request.data, is_allowed),
+            )
+            .await
             else {
                 warn!("TCP stream timed out");
                 return;

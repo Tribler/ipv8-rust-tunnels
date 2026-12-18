@@ -105,7 +105,13 @@ pub fn create_socket_with_retry(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
     Err("Could not create socket".to_owned())
 }
 
-pub async fn send_tcp_request(target: &Address, request: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+pub async fn send_tcp_request(
+    target: &Address,
+    request: &[u8],
+    allow_non_global: bool,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let is_allowed = |ip: IpAddr| allow_non_global || is_global(ip);
+
     let socket_addr = match target {
         Address::V4(addr) => SocketAddr::V4(*addr),
         Address::V6(addr) => SocketAddr::V6(*addr),
@@ -114,12 +120,12 @@ pub async fn send_tcp_request(target: &Address, request: &[u8]) -> Result<(Vec<u
             tokio::net::lookup_host((host, target.port()))
                 .await
                 .map_err(|e| format!("DNS lookup failed: {}", e))?
-                .find(|addr| is_global(addr.ip()))
+                .find(|addr| is_allowed(addr.ip()))
                 .ok_or_else(|| "target address is not global".to_string())?
         }
     };
 
-    if !is_global(socket_addr.ip()) {
+    if !is_allowed(socket_addr.ip()) {
         return Err("target address is not global".to_string());
     }
 
